@@ -1,468 +1,519 @@
-import React, { useState, useMemo, useCallback } from 'react';
-import { Probabilities, SimulationResult, ResultTab, MegaSenaContest } from './types';
-import { MEGASENA_HISTORY } from './megasena-history';
+// @ts-nocheck
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import type { SimulationResult, SimulationWorkerData } from './types';
 
-// --- CONSTANTS AND HELPERS (Defined outside component for performance) ---
+// Let TypeScript know about the XLSX library from the script tag
+declare const XLSX: any;
 
-const PROBABILIDADES_OFICIAIS: { [key: number]: Probabilities } = {
-    6: { sena: 50063860, quina: 154518, quadra: 2332 },
-    7: { sena: 7151980, quina: 44981, quadra: 1038 },
-    8: { sena: 1787995, quina: 17192, quadra: 539 },
-    9: { sena: 595998, quina: 7791, quadra: 312 },
-    10: { sena: 238399, quina: 3973, quadra: 195 },
-    11: { sena: 108363, quina: 2211, quadra: 129 },
-    12: { sena: 54182, quina: 1317, quadra: 90 },
-    13: { sena: 29175, quina: 828, quadra: 65 },
-    14: { sena: 16671, quina: 544, quadra: 48 },
-    15: { sena: 10003, quina: 370, quadra: 37 },
-    16: { sena: 6252, quina: 260, quadra: 29 },
-    17: { sena: 4045, quina: 188, quadra: 23 },
-    18: { sena: 2697, quina: 139, quadra: 19 },
-    19: { sena: 1845, quina: 105, quadra: 16 },
-    20: { sena: 1292, quina: 81, quadra: 13 },
+// --- Helper Functions ---
+const combinations = (n, k) => {
+  if (k < 0 || k > n) {
+    return 0;
+  }
+  if (k === 0 || k === n) {
+    return 1;
+  }
+  if (k > n / 2) {
+    k = n - k;
+  }
+  let res = 1;
+  for (let i = 1; i <= k; i++) {
+    res = res * (n - i + 1) / i;
+  }
+  return Math.round(res);
 };
 
-function combinations(n: number, k: number): number {
-    if (k < 0 || k > n) return 0;
-    if (k === 0 || k === n) return 1;
-    if (k > n / 2) k = n - k;
-    let res = 1;
-    for (let i = 1; i <= k; i++) {
-        res = (res * (n - i + 1)) / i;
+const generateUniqueRandomNumbers = (count, min, max) => {
+    const numbers = new Set();
+    while(numbers.size < count) {
+        const random = Math.floor(Math.random() * (max - min + 1)) + min;
+        numbers.add(random);
     }
-    return Math.round(res);
-}
-
-const formatInteger = (num: number) => new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 0 }).format(num);
-const formatCurrency = (num: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(num);
-
-const downloadCSV = (data: number[][], filename: string) => {
-    if (data.length === 0) return;
-    const header = data[0].map((_, i) => `Dezena_${i + 1}`).join(',');
-    const csvContent = [header, ...data.map(row => row.join(','))].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement("a");
-    const url = URL.createObjectURL(blob);
-    link.setAttribute("href", url);
-    link.setAttribute("download", filename);
-    link.style.visibility = 'hidden';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    return Array.from(numbers).sort((a, b) => a - b);
 };
 
 
-// --- UI HELPER COMPONENTS (Stateless) ---
+// --- Worker Code (Embedded) ---
+const workerCode = `
+  const generateUniqueRandomNumbers = (count, min, max) => {
+      const numbers = new Set();
+      while(numbers.size < count) {
+          const random = Math.floor(Math.random() * (max - min + 1)) + min;
+          numbers.add(random);
+      }
+      return Array.from(numbers);
+  };
 
-const Card: React.FC<{ children: React.ReactNode; className?: string }> = ({ children, className = '' }) => (
-    <div className={`bg-slate-800/50 backdrop-blur-sm border border-slate-700 rounded-2xl shadow-lg p-6 ${className}`}>
-        {children}
+  const simularQuina = (n_simulacoes, n_dezenas_apostadas) => {
+      const sorteio_gabarito = generateUniqueRandomNumbers(5, 1, 80);
+      const sorteioSet = new Set(sorteio_gabarito);
+
+      let quinas = 0;
+      let quadras = 0;
+      let ternos = 0;
+      let duques = 0;
+      
+      for (let i = 0; i < n_simulacoes; i++) {
+        const jogo_simulado = generateUniqueRandomNumbers(n_dezenas_apostadas, 1, 80);
+        let acertos = 0;
+        for (const dezena of jogo_simulado) {
+          if (sorteioSet.has(dezena)) {
+            acertos++;
+          }
+        }
+        switch (acertos) {
+          case 2: duques++; break;
+          case 3: ternos++; break;
+          case 4: quadras++; break;
+          case 5: quinas++; break;
+        }
+      }
+
+      return { duques, ternos, quadras, quinas, sorteioGabarito: sorteio_gabarito.sort((a,b) => a-b) };
+  };
+
+  self.onmessage = (event) => {
+      const { nSimulacoes, nDezenasApostadas } = event.data;
+      const result = simularQuina(nSimulacoes, nDezenasApostadas);
+      self.postMessage(result);
+  };
+`;
+
+
+// --- UI Components ---
+
+const Icon = ({ path, className = "w-6 h-6" }) => (
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className={className}>
+        <path d={path} />
+    </svg>
+);
+
+const LotteryBalls = ({ numbers }) => (
+    <div className="flex flex-wrap justify-center gap-2">
+        {numbers.map((num, index) => (
+            <div key={index} className="w-10 h-10 flex items-center justify-center bg-blue-500 rounded-full text-white font-bold text-lg shadow-md">
+                {num}
+            </div>
+        ))}
     </div>
 );
 
-const Stat: React.FC<{ label: string; value: string; icon: React.ReactNode }> = ({ label, value, icon }) => (
-    <div className="flex items-start space-x-3">
-        <div className="flex-shrink-0 text-cyan-400">{icon}</div>
-        <div>
-            <p className="text-sm font-medium text-slate-400">{label}</p>
-            <p className="text-lg font-bold text-white">{value}</p>
-        </div>
-    </div>
-);
+const ControlPanel = ({ nDezenas, setNDezenas }) => {
+    const PRECO_APOSTA_SIMPLES = 3.00;
+    const TOTAL_COMBINACOES = combinations(80, 5);
 
-const GameBall: React.FC<{ number: number }> = ({ number }) => (
-    <div className="flex items-center justify-center w-8 h-8 sm:w-10 sm:h-10 bg-slate-700 rounded-full text-white font-bold text-sm sm:text-base shadow-inner">
-        {String(number).padStart(2, '0')}
-    </div>
-);
-
-// --- MAIN APP COMPONENT ---
-
-export default function App() {
-    // --- STATE MANAGEMENT ---
-    const [dozensToBet, setDozensToBet] = useState(8);
-    const [gamesToGenerate, setGamesToGenerate] = useState(10);
-    const [generatedGames, setGeneratedGames] = useState<number[][]>([]);
-    
-    const [simulationsToRun, setSimulationsToRun] = useState(200000);
-    const [isSimulating, setIsSimulating] = useState(false);
-    const [simulationProgress, setSimulationProgress] = useState(0);
-    const [simulationResult, setSimulationResult] = useState<SimulationResult | null>(null);
-    const [activeTab, setActiveTab] = useState<ResultTab>('sena');
-    
-    const [megaSenaHistory, setMegaSenaHistory] = useState<MegaSenaContest[]>(MEGASENA_HISTORY);
-    const [historySearchTerm, setHistorySearchTerm] = useState('');
-
-    // --- DERIVED DATA & MEMOIZED CALCULATIONS ---
-    const betDetails = useMemo(() => {
-        const PRECO_APOSTA_SIMPLES = 6.00;
-        const TOTAL_COMBINACOES_SENA = combinations(60, 6);
-        const numeroDeApostas = combinations(dozensToBet, 6);
-        const custoTotal = numeroDeApostas * PRECO_APOSTA_SIMPLES;
-        const probabilidadeSena = TOTAL_COMBINACOES_SENA / numeroDeApostas;
-        return { numeroDeApostas, custoTotal, probabilidadeSena };
-    }, [dozensToBet]);
-    
-    const filteredHistory = useMemo(() => {
-        if (!historySearchTerm.trim()) {
-            return megaSenaHistory;
-        }
-        return megaSenaHistory.filter(contest =>
-            String(contest.concurso).includes(historySearchTerm)
-        );
-    }, [historySearchTerm, megaSenaHistory]);
-
-    // --- EVENT HANDLERS & LOGIC ---
-    const handleGenerateGames = useCallback(() => {
-        const allNumbers = Array.from({ length: 60 }, (_, i) => i + 1);
-        const newGames: number[][] = [];
-        for (let i = 0; i < gamesToGenerate; i++) {
-            const shuffled = [...allNumbers].sort(() => 0.5 - Math.random());
-            const game = shuffled.slice(0, dozensToBet).sort((a, b) => a - b);
-            newGames.push(game);
-        }
-        setGeneratedGames(newGames);
-    }, [gamesToGenerate, dozensToBet]);
-
-    const handleRunSimulation = useCallback(async () => {
-        setIsSimulating(true);
-        setSimulationProgress(0);
-        setSimulationResult(null);
-
-        const sorteioGabarito = new Set<number>();
-        while(sorteioGabarito.size < 6) {
-            sorteioGabarito.add(Math.floor(Math.random() * 60) + 1);
-        }
-        const sorteioArray = Array.from(sorteioGabarito).sort((a,b) => a - b);
-
-        const senaJogos: number[][] = [];
-        const quinaJogos: number[][] = [];
-        const quadraJogos: number[][] = [];
-
-        const CHUNK_SIZE = 10000;
-        for (let i = 0; i < simulationsToRun; i += CHUNK_SIZE) {
-            const chunkEnd = Math.min(i + CHUNK_SIZE, simulationsToRun);
-            for (let j = i; j < chunkEnd; j++) {
-                const jogoSimulado = new Set<number>();
-                 while(jogoSimulado.size < dozensToBet) {
-                    jogoSimulado.add(Math.floor(Math.random() * 60) + 1);
-                }
-                
-                let acertos = 0;
-                sorteioGabarito.forEach(num => {
-                    if (jogoSimulado.has(num)) {
-                        acertos++;
-                    }
-                });
-                
-                const jogoSimuladoArray = Array.from(jogoSimulado).sort((a,b) => a - b);
-                if (acertos === 6) senaJogos.push(jogoSimuladoArray);
-                else if (acertos === 5) quinaJogos.push(jogoSimuladoArray);
-                else if (acertos === 4) quadraJogos.push(jogoSimuladoArray);
-            }
-            
-            setSimulationProgress(Math.round((chunkEnd / simulationsToRun) * 100));
-            await new Promise(resolve => setTimeout(resolve, 0)); // Yield to main thread
-        }
-
-        setSimulationResult({
-            senas: senaJogos.length,
-            quinas: quinaJogos.length,
-            quadras: quadraJogos.length,
-            senaJogos,
-            quinaJogos,
-            quadraJogos,
-            sorteioUsado: sorteioArray,
-        });
-        setIsSimulating(false);
-    }, [simulationsToRun, dozensToBet]);
-
-    const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
-        const file = event.target.files?.[0];
-        if (!file) return;
-
-        const reader = new FileReader();
-        reader.onload = (e) => {
-            const text = e.target?.result as string;
-            if (!text) {
-                alert("Erro ao ler o arquivo.");
-                return;
-            }
-
-            try {
-                const rows = text.split(/[\r\n]+/).filter(row => row.trim() !== '');
-                if (rows.length < 2) throw new Error("Arquivo CSV inválido ou vazio. Deve conter cabeçalho e pelo menos uma linha de dados.");
-
-                const header = rows[0].split(',').map(h => h.trim().toLowerCase().replace(/"/g, ''));
-                const contestIndex = header.indexOf('concurso');
-                const dateIndex = header.indexOf('data');
-                const dozensIndex = header.indexOf('dezenas');
-
-                if (contestIndex === -1 || dateIndex === -1 || dozensIndex === -1) {
-                    throw new Error("Cabeçalho do CSV inválido. As colunas 'concurso', 'data' e 'dezenas' são obrigatórias.");
-                }
-
-                const newHistory: MegaSenaContest[] = [];
-                for (let i = 1; i < rows.length; i++) {
-                    const columns = rows[i].split(',');
-                     if (columns.length < header.length) {
-                        console.warn(`Pulando linha ${i + 1} por número incorreto de colunas.`);
-                        continue;
-                    }
-                    
-                    const dezenas = columns[dozensIndex]
-                        .trim()
-                        .replace(/"/g, '')
-                        .split('-') 
-                        .map(Number);
-                    
-                    if (dezenas.some(isNaN) || dezenas.length === 0) {
-                        console.warn(`Pulando linha ${i + 1} por dezenas inválidas: ${columns[dozensIndex]}`);
-                        continue;
-                    }
-
-                     const concurso = parseInt(columns[contestIndex], 10);
-                    if (isNaN(concurso)) {
-                        console.warn(`Pulando linha ${i + 1} por concurso inválido: ${columns[contestIndex]}`);
-                        continue;
-                    }
-
-                    newHistory.push({
-                        concurso: concurso,
-                        data: columns[dateIndex].trim().replace(/"/g, ''),
-                        dezenas: dezenas.sort((a,b) => a-b),
-                    });
-                }
-                
-                if (newHistory.length === 0) {
-                     throw new Error("Nenhum concurso válido encontrado no arquivo.");
-                }
-
-                newHistory.sort((a, b) => b.concurso - a.concurso);
-                setMegaSenaHistory(newHistory);
-                alert(`Histórico importado com sucesso! ${newHistory.length} concursos carregados.`);
-
-            } catch (error) {
-                if (error instanceof Error) {
-                    alert(`Erro ao processar o arquivo: ${error.message}`);
-                } else {
-                    alert('Ocorreu um erro desconhecido ao processar o arquivo.');
-                }
-            } finally {
-                 if (event.target) {
-                    event.target.value = '';
-                }
-            }
+    const { numeroDeApostas, custoTotal, probabilidadeAcerto } = useMemo(() => {
+        const numApostas = combinations(nDezenas, 5);
+        const custo = numApostas * PRECO_APOSTA_SIMPLES;
+        const prob = TOTAL_COMBINACOES / numApostas;
+        return {
+            numeroDeApostas: numApostas,
+            custoTotal: custo,
+            probabilidadeAcerto: prob,
         };
-        reader.onerror = () => {
-             alert('Erro ao ler o arquivo.');
-             if (event.target) {
-                event.target.value = '';
-            }
-        };
-        reader.readAsText(file);
-    };
+    }, [nDezenas]);
+    
+    const sliderBackground = `linear-gradient(to right, #4F46E5 0%, #4F46E5 ${((nDezenas - 5) / (15 - 5)) * 100}%, #4B5563 ${((nDezenas - 5) / (15 - 5)) * 100}%, #4B5563 100%)`;
 
-    const handleRestoreDefaultHistory = useCallback(() => {
-        setMegaSenaHistory(MEGASENA_HISTORY);
-        alert('Histórico padrão restaurado.');
-    }, []);
 
-    // --- RENDER ---
     return (
-        <div className="bg-slate-900 text-slate-200 min-h-screen p-4 sm:p-8 font-sans">
-            <div className="max-w-7xl mx-auto">
-                <header className="text-center mb-10">
-                    <h1 className="text-4xl sm:text-5xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-cyan-400 to-emerald-500">
-                        Garimpo Mega-Sena
-                    </h1>
-                    <p className="text-slate-400 mt-2">Simulador de Apostas e Análise de Probabilidades</p>
-                </header>
-
-                <main className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-                    {/* Left Column: Controls & Game Generation */}
-                    <div className="flex flex-col gap-8">
-                        <Card>
-                            <h2 className="text-2xl font-bold mb-4 text-emerald-400">1. Painel de Controle</h2>
-                            <div className="space-y-4">
-                                <label htmlFor="dozens-slider" className="block text-sm font-medium text-slate-300">
-                                    Dezenas para Apostar: <span className="font-bold text-white text-lg">{dozensToBet}</span>
-                                </label>
-                                <input
-                                    id="dozens-slider"
-                                    type="range"
-                                    min="6"
-                                    max="20"
-                                    value={dozensToBet}
-                                    onChange={(e) => setDozensToBet(Number(e.target.value))}
-                                    className="w-full h-2 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-emerald-500"
-                                />
-                            </div>
-                            <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                <Stat label="Custo Total" value={formatCurrency(betDetails.custoTotal)} icon={<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="12" y1="1" x2="12" y2="23"></line><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path></svg>} />
-                                <Stat label="Equivale a Jogos" value={`${formatInteger(betDetails.numeroDeApostas)}`} icon={<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path><rect x="8" y="2" width="8" height="4" rx="1" ry="1"></rect></svg>} />
-                                <Stat label="Chance de Sena" value={`1 em ${formatInteger(betDetails.probabilidadeSena)}`} icon={<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m10.4 12.6 2.8 2.8-2.8 2.8"></path></svg>} />
-                            </div>
-                        </Card>
-                        <Card>
-                             <h2 className="text-2xl font-bold mb-4 text-emerald-400">2. Gerador de Jogos</h2>
-                             <div className="flex flex-col sm:flex-row gap-4 items-center mb-4">
-                                 <input
-                                     type="number"
-                                     min="1"
-                                     max="100"
-                                     value={gamesToGenerate}
-                                     onChange={(e) => setGamesToGenerate(Math.max(1, Math.min(100, Number(e.target.value))))}
-                                     className="w-full sm:w-auto flex-grow bg-slate-700 text-white border border-slate-600 rounded-md px-3 py-2 focus:ring-2 focus:ring-emerald-500 focus:outline-none"
-                                 />
-                                 <button onClick={handleGenerateGames} className="w-full sm:w-auto bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2 px-6 rounded-md transition-colors duration-200">
-                                     Gerar
-                                 </button>
-                             </div>
-                             {generatedGames.length > 0 && (
-                                <div className="space-y-4 max-h-80 overflow-y-auto pr-2">
-                                     {generatedGames.map((game, index) => (
-                                         <div key={index} className="flex items-center gap-2 bg-slate-700/50 p-2 rounded-lg">
-                                             <span className="font-mono text-sm text-slate-400 w-12 text-center">#{index + 1}</span>
-                                             <div className="flex flex-wrap gap-1">
-                                                {game.map(num => <GameBall key={num} number={num} />)}
-                                             </div>
-                                         </div>
-                                     ))}
-                                 </div>
-                             )}
-                             {generatedGames.length > 0 && (
-                                 <button onClick={() => downloadCSV(generatedGames, 'Meus_Jogos.csv')} className="mt-4 w-full bg-slate-600 hover:bg-slate-700 text-white font-bold py-2 px-4 rounded-md transition-colors duration-200">
-                                     Download CSV
-                                 </button>
-                             )}
-                        </Card>
-                        <Card>
-                            <h2 className="text-2xl font-bold mb-4 text-emerald-400">3. Histórico de Resultados</h2>
-                            <div className="bg-slate-700/50 p-3 rounded-lg mb-4 border border-slate-600">
-                                <p className="text-slate-300 text-sm mb-2 font-semibold">
-                                    Importar histórico customizado
-                                </p>
-                                <p className="text-slate-400 text-xs mb-3">
-                                    Colunas CSV: <code className="bg-slate-600 px-1 rounded text-white">concurso</code>, <code className="bg-slate-600 px-1 rounded text-white">data</code>, <code className="bg-slate-600 px-1 rounded text-white">dezenas</code> (ex: "04-08-15-16-23-42").
-                                </p>
-                                <div className="flex flex-col sm:flex-row gap-2">
-                                    <label htmlFor="csv-upload" className="w-full text-center flex-grow cursor-pointer bg-slate-600 hover:bg-slate-700 text-white font-bold py-2 px-4 rounded-md transition-colors duration-200 text-sm">
-                                        Carregar CSV
-                                    </label>
-                                    <input
-                                        type="file"
-                                        id="csv-upload"
-                                        accept=".csv,text/csv"
-                                        onChange={handleFileUpload}
-                                        className="hidden"
-                                    />
-                                    <button onClick={handleRestoreDefaultHistory} title="Restaurar histórico original" className="w-full sm:w-auto bg-slate-600 hover:bg-slate-700 text-white font-bold py-2 px-2 rounded-md transition-colors duration-200">
-                                        <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-5 h-5 mx-auto"><path d="M3 2v6h6"></path><path d="M21 12A9 9 0 0 0 6 5.3L3 8"></path><path d="M21 22v-6h-6"></path><path d="M3 12a9 9 0 0 0 15 6.7l3-2.7"></path></svg>
-                                    </button>
-                                </div>
-                            </div>
-                            <input
-                                type="text"
-                                placeholder="Buscar por concurso..."
-                                value={historySearchTerm}
-                                onChange={(e) => setHistorySearchTerm(e.target.value)}
-                                className="w-full bg-slate-700 text-white border border-slate-600 rounded-md px-3 py-2 mb-4 focus:ring-2 focus:ring-emerald-500 focus:outline-none"
-                            />
-                            <div className="space-y-3 max-h-80 overflow-y-auto pr-2">
-                                {filteredHistory.length > 0 ? (
-                                    filteredHistory.map((contest) => (
-                                        <div key={contest.concurso} className="bg-slate-700/50 p-3 rounded-lg">
-                                            <div className="flex justify-between items-center mb-2">
-                                                <span className="font-bold text-white">Concurso {contest.concurso}</span>
-                                                <span className="text-sm text-slate-400">{new Date(contest.data).toLocaleDateString('pt-BR', { timeZone: 'UTC' })}</span>
-                                            </div>
-                                            <div className="flex flex-wrap gap-1 justify-center">
-                                                {contest.dezenas.map(num => <GameBall key={num} number={num} />)}
-                                            </div>
-                                        </div>
-                                    ))
-                                ) : (
-                                    <p className="text-slate-500 text-center py-4">Nenhum resultado encontrado.</p>
-                                )}
-                            </div>
-                        </Card>
-                    </div>
-
-                    {/* Right Column: Simulation */}
-                    <div className="flex flex-col gap-8">
-                         <Card>
-                            <h2 className="text-2xl font-bold mb-4 text-cyan-400">4. Simulação Monte Carlo</h2>
-                             <div className="flex flex-col sm:flex-row gap-4 items-center mb-4">
-                                 <input
-                                     type="number"
-                                     step="10000"
-                                     min="1000"
-                                     max="5000000"
-                                     value={simulationsToRun}
-                                     onChange={(e) => setSimulationsToRun(Number(e.target.value))}
-                                     className="w-full sm:w-auto flex-grow bg-slate-700 text-white border border-slate-600 rounded-md px-3 py-2 focus:ring-2 focus:ring-cyan-500 focus:outline-none"
-                                     disabled={isSimulating}
-                                 />
-                                 <button onClick={handleRunSimulation} disabled={isSimulating} className="w-full sm:w-auto bg-cyan-600 hover:bg-cyan-700 disabled:bg-slate-600 disabled:cursor-not-allowed text-white font-bold py-2 px-6 rounded-md transition-colors duration-200">
-                                     {isSimulating ? `Simulando...` : 'Iniciar Simulação'}
-                                 </button>
-                             </div>
-
-                             {isSimulating && (
-                                 <div>
-                                     <div className="w-full bg-slate-700 rounded-full h-2.5">
-                                         <div className="bg-cyan-500 h-2.5 rounded-full" style={{ width: `${simulationProgress}%` }}></div>
-                                     </div>
-                                     <p className="text-center text-sm mt-2 text-slate-400">{simulationProgress}%</p>
-                                 </div>
-                             )}
-
-                             {simulationResult && (
-                                 <div className="mt-6 animate-fade-in">
-                                    <h3 className="text-lg font-bold text-slate-300">Resultado da Simulação</h3>
-                                    <p className="text-sm text-slate-400 mb-2">Sorteio de referência:</p>
-                                    <div className="flex gap-2 justify-center mb-4">{simulationResult.sorteioUsado.map(n => <GameBall key={n} number={n}/>)}</div>
-                                    
-                                    <div className="space-y-2 text-sm">
-                                      <p>Jogos simulados: <span className="font-bold text-white">{formatInteger(simulationsToRun)}</span></p>
-                                      <p>Quadras (4 acertos): <span className="font-bold text-white">{formatInteger(simulationResult.quadras)}</span></p>
-                                      <p>Quinas (5 acertos): <span className="font-bold text-white">{formatInteger(simulationResult.quinas)}</span></p>
-                                      <p>Senas (6 acertos): <span className="font-bold text-white">{formatInteger(simulationResult.senas)}</span></p>
-                                    </div>
-
-                                    <div className="mt-4 border-t border-slate-700 pt-4">
-                                        <h4 className="font-bold text-slate-300 mb-2">Jogos Premiados</h4>
-                                         <div className="flex border-b border-slate-700 mb-2">
-                                            {(['sena', 'quina', 'quadra'] as ResultTab[]).map(tab => (
-                                                <button key={tab} onClick={() => setActiveTab(tab)} className={`capitalize px-4 py-2 text-sm font-medium transition-colors ${activeTab === tab ? 'border-b-2 border-cyan-400 text-cyan-400' : 'text-slate-400 hover:text-white'}`}>
-                                                    {tab} ({formatInteger(simulationResult[`${tab}s` as keyof SimulationResult] as number)})
-                                                </button>
-                                            ))}
-                                        </div>
-                                        <div className="max-h-60 overflow-y-auto pr-2">
-                                          {(simulationResult[`${activeTab}Jogos` as keyof SimulationResult] as number[][]).length > 0 ? (
-                                              <div className="space-y-2">
-                                                  {(simulationResult[`${activeTab}Jogos` as keyof SimulationResult] as number[][]).map((game, i) => (
-                                                      <div key={i} className="flex flex-wrap gap-1 p-1 bg-slate-900/50 rounded">
-                                                          {game.map(n => <GameBall key={n} number={n}/>)}
-                                                      </div>
-                                                  ))}
-                                              </div>
-                                          ) : <p className="text-slate-500 text-center py-4">Nenhum jogo premiado nesta categoria.</p>}
-                                        </div>
-                                         {(simulationResult[`${activeTab}Jogos` as keyof SimulationResult] as number[][]).length > 0 &&
-                                          <button onClick={() => downloadCSV(simulationResult[`${activeTab}Jogos` as keyof SimulationResult] as number[][], `Ganhadores_${activeTab}.csv`)} className="mt-4 w-full bg-slate-600 hover:bg-slate-700 text-white font-bold py-2 px-4 rounded-md transition-colors duration-200">
-                                             Download {activeTab.charAt(0).toUpperCase() + activeTab.slice(1)} CSV
-                                         </button>
-                                         }
-                                    </div>
-                                 </div>
-                             )}
-                         </Card>
-                    </div>
-                </main>
+         <div className="bg-gray-800/50 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-gray-700 hover:border-indigo-500 transition-all duration-300">
+            <h2 className="text-xl font-bold mb-4 flex items-center gap-2">
+                <Icon path="M10.343 3.94c.09-.542.56-1.007 1.11-1.11l.286-.057a2.25 2.25 0 012.505 2.505l-.057.286c-.103.55-.569 1.02-.111 1.11l.44-.08c.532-.096 1.03.356 1.03.903v4.034c0 .547-.498.999-1.03.903l-.44-.08c-.552.09-.98.603-1.11 1.11l-.057.286a2.25 2.25 0 01-2.505 2.505l-.286-.057c-.55-.103-1.018.36-1.11.903H7.402c-.09-.542-.56-1.007-1.11-1.11l-.286-.057a2.25 2.25 0 01-2.505-2.505l.057-.286c.103-.55.569-1.02.111-1.11l-.44.08c-.532.096-1.03-.356-1.03-.903V8.416c0-.547.498-.999 1.03-.903l.44.08c.552-.09.98-.603 1.11-1.11l.057-.286a2.25 2.25 0 012.505-2.505l.286.057zM12 13.5a1.5 1.5 0 100-3 1.5 1.5 0 000 3z" />
+                Painel de Controle
+            </h2>
+             <div className="space-y-4">
+                <div>
+                    <label htmlFor="dezenas" className="block mb-2 font-medium">Dezenas para apostar: <span className="text-indigo-400 font-bold text-lg">{nDezenas}</span></label>
+                    <input
+                        id="dezenas"
+                        type="range"
+                        min="5"
+                        max="15"
+                        value={nDezenas}
+                        onChange={(e) => setNDezenas(Number(e.target.value))}
+                        className="w-full h-2 bg-gray-700 rounded-lg appearance-none cursor-pointer"
+                        style={{ background: sliderBackground }}
+                    />
+                </div>
+                <div className="bg-gray-900/50 p-4 rounded-lg space-y-2">
+                    <p>Isso equivale a: <span className="font-bold text-green-400">{numeroDeApostas.toLocaleString('pt-BR')}</span> apostas simples</p>
+                    <p>Custo total da aposta: <span className="font-bold text-green-400">R$ {custoTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span></p>
+                    <p>Chance de acertar a Quina: <span className="font-bold text-green-400">1 em {Math.round(probabilidadeAcerto).toLocaleString('pt-BR')}</span></p>
+                </div>
             </div>
         </div>
     );
+};
+
+const GameGenerator = ({ nDezenas }) => {
+    const [numJogos, setNumJogos] = useState(1);
+    const [jogosGerados, setJogosGerados] = useState([]);
+
+    const handleGenerate = () => {
+        const jogos = [];
+        for(let i=0; i < numJogos; i++) {
+            jogos.push(generateUniqueRandomNumbers(nDezenas, 1, 80));
+        }
+        setJogosGerados(jogos);
+    }
+    
+    return (
+        <div className="bg-gray-800/50 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-gray-700 hover:border-indigo-500 transition-all duration-300">
+            <h2 className="text-xl font-bold mb-4 flex items-center gap-2">
+                <Icon path="M15.59 14.37a6 6 0 01-5.84 7.38v-4.82a4 4 0 015.84-3.58l-1.8-1.8a2 2 0 00-2.83 0M12 12l9 9" />
+                Gerador de Jogos
+            </h2>
+            <div className="flex gap-4 mb-4">
+                <input
+                    type="number"
+                    value={numJogos}
+                    onChange={(e) => setNumJogos(Math.max(1, Number(e.target.value)))}
+                    className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    min="1"
+                />
+                <button onClick={handleGenerate} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-4 rounded-md transition-colors">Gerar</button>
+            </div>
+            {jogosGerados.length > 0 && (
+                <div className="bg-gray-900/50 p-4 rounded-lg max-h-48 overflow-y-auto">
+                    <ul className="space-y-2">
+                        {jogosGerados.map((jogo, index) => (
+                            <li key={index} className="text-sm font-mono bg-gray-700/50 p-2 rounded">
+                                {jogo.join(', ')}
+                            </li>
+                        ))}
+                    </ul>
+                </div>
+            )}
+        </div>
+    );
+};
+
+const SimulationRunner = ({ nDezenas }) => {
+    const [nSimulacoes, setNSimulacoes] = useState(5_000_000);
+    const [simulationsForLastResult, setSimulationsForLastResult] = useState(nSimulacoes);
+    const [resultado, setResultado] = useState<SimulationResult | null>(null);
+    const [loading, setLoading] = useState(false);
+    const workerRef = useRef<Worker | null>(null);
+
+    useEffect(() => {
+        const blob = new Blob([workerCode], { type: 'application/javascript' });
+        const workerUrl = URL.createObjectURL(blob);
+        workerRef.current = new Worker(workerUrl);
+
+        workerRef.current.onmessage = (event: MessageEvent<SimulationResult>) => {
+            setResultado(event.data);
+            setLoading(false);
+        };
+
+        return () => {
+            workerRef.current?.terminate();
+            URL.revokeObjectURL(workerUrl);
+        };
+    }, []);
+
+    const handleSimulate = () => {
+        if (workerRef.current) {
+            setLoading(true);
+            setResultado(null);
+            setSimulationsForLastResult(nSimulacoes);
+            const data: SimulationWorkerData = { nSimulacoes, nDezenasApostadas: nDezenas };
+            workerRef.current.postMessage(data);
+        }
+    };
+
+    return (
+        <div className="bg-gray-800/50 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-gray-700 hover:border-indigo-500 transition-all duration-300">
+            <h2 className="text-xl font-bold mb-4 flex items-center gap-2">
+                 <Icon path="M3.375 4.5C2.339 4.5 1.5 5.34 1.5 6.375V17.625c0 1.036.84 1.875 1.875 1.875h17.25c1.035 0 1.875-.84 1.875-1.875V6.375c0-1.036-.84-1.875-1.875-1.875H3.375zM9 8.25a.75.75 0 000 1.5h6a.75.75 0 000-1.5H9zM9 12a.75.75 0 000 1.5h6a.75.75 0 000-1.5H9z" />
+                Simulação de Monte Carlo
+            </h2>
+            <div className="flex gap-4 mb-4">
+                 <input
+                    type="number"
+                    value={nSimulacoes}
+                    onChange={(e) => setNSimulacoes(Number(e.target.value))}
+                    className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    placeholder="Número de simulações"
+                />
+                <button onClick={handleSimulate} disabled={loading} className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-500 disabled:cursor-not-allowed text-white font-bold py-2 px-6 rounded-md transition-colors whitespace-nowrap">
+                    {loading ? 'Simulando...' : 'Simular'}
+                </button>
+            </div>
+            {loading && <div className="text-center p-4">Rodando simulações, isso pode levar um momento...</div>}
+            {resultado && (
+                <div className="space-y-4">
+                    <div className="bg-gray-900/50 p-4 rounded-lg">
+                        <h3 className="font-bold text-center mb-2">Sorteio de Referência</h3>
+                        <LotteryBalls numbers={resultado.sorteioGabarito} />
+                    </div>
+                     <div className="bg-gray-900/50 p-4 rounded-lg">
+                        <h3 className="font-bold mb-2">Resumo dos Acertos ({nDezenas} Dezenas)</h3>
+                        <div className="grid grid-cols-2 gap-2 text-sm">
+                            <p>Duques (2): <span className="font-bold text-indigo-400">{resultado.duques.toLocaleString('pt-BR')}</span></p>
+                            <p>Ternos (3): <span className="font-bold text-indigo-400">{resultado.ternos.toLocaleString('pt-BR')}</span></p>
+                            <p>Quadras (4): <span className="font-bold text-indigo-400">{resultado.quadras.toLocaleString('pt-BR')}</span></p>
+                            <p>Quinas (5): <span className="font-bold text-indigo-400">{resultado.quinas.toLocaleString('pt-BR')}</span></p>
+                        </div>
+                    </div>
+                    <div className="bg-gray-900/50 p-4 rounded-lg">
+                        <h3 className="font-bold mb-2">Frequência de Prêmios na Simulação</h3>
+                        <div className="grid grid-cols-2 gap-2 text-sm">
+                            {resultado.duques > 0 && <p>Duque: 1 a cada <span className="font-bold text-indigo-400">{(simulationsForLastResult/resultado.duques).toLocaleString('pt-BR', {maximumFractionDigits: 1})}</span></p>}
+                            {resultado.ternos > 0 && <p>Terno: 1 a cada <span className="font-bold text-indigo-400">{(simulationsForLastResult/resultado.ternos).toLocaleString('pt-BR', {maximumFractionDigits: 1})}</span></p>}
+                            {resultado.quadras > 0 && <p>Quadra: 1 a cada <span className="font-bold text-indigo-400">{(simulationsForLastResult/resultado.quadras).toLocaleString('pt-BR', {maximumFractionDigits: 0})}</span></p>}
+                            {resultado.quinas > 0 && <p>Quina: 1 a cada <span className="font-bold text-indigo-400">{(simulationsForLastResult/resultado.quinas).toLocaleString('pt-BR', {maximumFractionDigits: 0})}</span></p>}
+                        </div>
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+};
+
+const ResultsAnalyzer = () => {
+    const [file, setFile] = useState(null);
+    const [analysis, setAnalysis] = useState(null);
+    const [isLoading, setIsLoading] = useState(false);
+    const [error, setError] = useState(null);
+    const fileInputRef = useRef(null);
+
+    const handleFileChange = (e) => {
+        if (e.target.files) {
+            setFile(e.target.files[0]);
+            setAnalysis(null);
+            setError(null);
+        }
+    };
+
+    const triggerFileSelect = () => {
+        fileInputRef.current?.click();
+    };
+
+    const handleAnalyze = async () => {
+        if (!file) {
+            setError("Por favor, selecione um arquivo primeiro.");
+            return;
+        }
+
+        setIsLoading(true);
+        setError(null);
+        setAnalysis(null);
+
+        try {
+            const data = await file.arrayBuffer();
+            const workbook = XLSX.read(data);
+            const sheetName = workbook.SheetNames[0];
+            const worksheet = workbook.Sheets[sheetName];
+            const json = XLSX.utils.sheet_to_json(worksheet, { header: 1 });
+            
+            const frequencies = {};
+            for (let i = 1; i <= 80; i++) {
+                frequencies[i] = 0;
+            }
+
+            let totalDraws = 0;
+
+            // Iterate over all rows from the sheet
+            for (const row of json) {
+                // Ensure row is an array and not empty
+                if (!Array.isArray(row) || row.length === 0) {
+                    continue;
+                }
+
+                // Extract all valid Quina numbers (1-80) from the row
+                const quinaNumbersInRow = row
+                    .map(cell => Number(cell))
+                    .filter(n => !isNaN(n) && n >= 1 && n <= 80 && Number.isInteger(n));
+
+                // If we find exactly 5 numbers, we assume it's a valid draw
+                if (quinaNumbersInRow.length === 5) {
+                    totalDraws++;
+                    for (const num of quinaNumbersInRow) {
+                        frequencies[num]++;
+                    }
+                } 
+                // If we find more than 5 (e.g., a contest number is included),
+                // we heuristically assume the last 5 are the drawn numbers.
+                // This handles common formats from Caixa where contest number is first.
+                else if (quinaNumbersInRow.length > 5) {
+                    const potentialDraw = quinaNumbersInRow.slice(-5);
+                    totalDraws++;
+                    for (const num of potentialDraw) {
+                        frequencies[num]++;
+                    }
+                }
+            }
+
+
+            if (totalDraws === 0) {
+              throw new Error("Nenhum sorteio válido encontrado. Verifique se o arquivo contém linhas com 5 dezenas entre 1 e 80.");
+            }
+
+            const sortedFrequencies = Object.entries(frequencies)
+                .map(([num, freq]) => [Number(num), freq])
+                .sort((a, b) => b[1] - a[1]);
+
+            setAnalysis({
+                frequencies,
+                mostFrequent: sortedFrequencies.slice(0, 5),
+                leastFrequent: sortedFrequencies.slice(-5).reverse(),
+                totalDraws,
+            });
+
+        } catch (e) {
+            console.error(e);
+            setError(e instanceof Error ? e.message : "Ocorreu um erro ao processar o arquivo. Verifique o formato.");
+        } finally {
+            setIsLoading(false);
+        }
+    };
+
+    const FrequencyHeatmap = ({ frequencies }) => {
+        const allFrequencies = Object.values(frequencies);
+        const maxFreq = Math.max(...allFrequencies);
+        const minFreq = Math.min(...allFrequencies);
+
+        const getColor = (freq) => {
+            if (maxFreq === minFreq) return 'bg-gray-700';
+            const intensity = (freq - minFreq) / (maxFreq - minFreq);
+            const lightness = 40 + intensity * 50;
+            return `hsl(231, 80%, ${lightness}%)`;
+        };
+
+        return (
+            <div className="grid grid-cols-10 gap-1.5 p-4 bg-gray-900/50 rounded-lg">
+                {Object.entries(frequencies).map(([num, freq]) => (
+                    <div
+                        key={num}
+                        className="aspect-square flex items-center justify-center rounded-md text-xs font-bold transition-transform transform hover:scale-110"
+                        style={{ backgroundColor: getColor(freq) }}
+                        title={`Número ${num}: ${freq} vezes`}
+                    >
+                        {num}
+                    </div>
+                ))}
+            </div>
+        );
+    };
+
+    return (
+        <div className="bg-gray-800/50 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-gray-700 hover:border-indigo-500 transition-all duration-300">
+            <h2 className="text-xl font-bold mb-4 flex items-center gap-2">
+                <Icon path="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m.75 12l3 3m0 0l3-3m-3 3v-6m-1.5-9H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z" />
+                Analisador de Resultados
+            </h2>
+            <div className="space-y-4">
+                <p className="text-sm text-gray-400">
+                    Faça o upload de uma planilha (.xlsx, .csv) com resultados. O sistema espera que os 5 números sorteados estejam nas primeiras 5 colunas de cada linha.
+                </p>
+                <div className="flex items-center gap-4">
+                    <input type="file" ref={fileInputRef} onChange={handleFileChange} className="hidden" accept=".xlsx, .xls, .csv" />
+                    <button
+                        onClick={triggerFileSelect}
+                        className="flex-grow bg-gray-700 hover:bg-gray-600 text-white font-bold py-2 px-4 rounded-md transition-colors flex items-center justify-center gap-2"
+                    >
+                        <Icon path="M12 16.5V9.75m0 0l3 3m-3-3l-3 3M6.75 19.5a4.5 4.5 0 01-1.41-8.775 5.25 5.25 0 0110.233-2.33 3 3 0 013.758 3.848A3.752 3.752 0 0118 19.5H6.75z" />
+                        {file ? file.name : "Selecionar Arquivo"}
+                    </button>
+                    <button
+                        onClick={handleAnalyze}
+                        disabled={isLoading || !file}
+                        className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-500 disabled:cursor-not-allowed text-white font-bold py-2 px-6 rounded-md transition-colors whitespace-nowrap"
+                    >
+                        {isLoading ? "Analisando..." : "Analisar"}
+                    </button>
+                </div>
+                {error && <div className="text-red-400 text-center p-2 bg-red-900/50 rounded-md">{error}</div>}
+                {isLoading && <div className="text-center p-4">Processando arquivo...</div>}
+                {analysis && (
+                    <div className="space-y-6 pt-4">
+                        <div className="bg-gray-900/50 p-4 rounded-lg">
+                            <h3 className="font-bold text-center mb-4">Frequência dos Números (Total de {analysis.totalDraws.toLocaleString('pt-BR')} sorteios)</h3>
+                            <FrequencyHeatmap frequencies={analysis.frequencies} />
+                        </div>
+                        <div className="grid md:grid-cols-2 gap-4">
+                            <div className="bg-gray-900/50 p-4 rounded-lg">
+                                <h3 className="font-bold mb-2">Mais Sorteados</h3>
+                                <ul className="space-y-1">
+                                    {analysis.mostFrequent.map(([num, freq]) => (
+                                        <li key={num} className="flex justify-between items-center text-sm">
+                                            <span>Número <span className="font-bold text-indigo-400">{num}</span></span>
+                                            <span className="text-gray-400">{freq.toLocaleString('pt-BR')} vezes</span>
+                                        </li>
+                                    ))}
+                                </ul>
+                            </div>
+                            <div className="bg-gray-900/50 p-4 rounded-lg">
+                                <h3 className="font-bold mb-2">Menos Sorteados</h3>
+                                <ul className="space-y-1">
+                                    {analysis.leastFrequent.map(([num, freq]) => (
+                                        <li key={num} className="flex justify-between items-center text-sm">
+                                            <span>Número <span className="font-bold text-indigo-400">{num}</span></span>
+                                            <span className="text-gray-400">{freq.toLocaleString('pt-BR')} vezes</span>
+                                        </li>
+                                    ))}
+                                </ul>
+                            </div>
+                        </div>
+                    </div>
+                )}
+            </div>
+        </div>
+    );
+};
+
+
+// --- Main App Component ---
+
+function App() {
+  const [nDezenasApostadas, setNDezenasApostadas] = useState(5);
+  const [activeTab, setActiveTab] = useState('simulator');
+
+  const getTabClass = (tabName) => {
+    return activeTab === tabName
+      ? "bg-indigo-600 text-white font-bold py-2 px-6 rounded-md transition-colors"
+      : "bg-gray-700 hover:bg-gray-600 text-gray-300 font-bold py-2 px-6 rounded-md transition-colors";
+  };
+
+  return (
+    <div className="min-h-screen bg-gray-900 text-gray-200 font-sans p-4 sm:p-8" style={{background: 'radial-gradient(circle, rgba(19,26,49,1) 0%, rgba(11,15,29,1) 100%)'}}>
+        <div className="max-w-4xl mx-auto">
+            <header className="text-center mb-8">
+                 <h1 className="text-4xl sm:text-5xl font-bold text-transparent bg-clip-text bg-gradient-to-r from-purple-400 via-indigo-400 to-blue-400 relative">
+                    Analisador de Apostas Quina
+                     <span className="absolute -top-1 -left-2 w-full h-full bg-gradient-to-r from-purple-500 to-blue-500 blur-2xl opacity-20"></span>
+                </h1>
+                <p className="text-gray-400 mt-2">Sua ferramenta completa para análise e simulação.</p>
+            </header>
+            
+            <div className="flex justify-center items-center gap-4 mb-8">
+                <button onClick={() => setActiveTab('simulator')} className={getTabClass('simulator')}>
+                    Simulador
+                </button>
+                <button onClick={() => setActiveTab('analyzer')} className={getTabClass('analyzer')}>
+                    Analisador
+                </button>
+            </div>
+
+            <main>
+                {activeTab === 'simulator' && (
+                    <div className="space-y-6">
+                        <ControlPanel nDezenas={nDezenasApostadas} setNDezenas={setNDezenasApostadas} />
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                            <GameGenerator nDezenas={nDezenasApostadas} />
+                            <SimulationRunner nDezenas={nDezenasApostadas} />
+                        </div>
+                    </div>
+                )}
+
+                {activeTab === 'analyzer' && (
+                    <ResultsAnalyzer />
+                )}
+            </main>
+        </div>
+    </div>
+  );
 }
+
+export default App;
